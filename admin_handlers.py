@@ -1,4 +1,5 @@
 from __future__ import annotations
+from analytics_options import tracks_telegram
 from datetime import datetime
 import asyncio
 
@@ -45,6 +46,71 @@ _content_album_tasks = {}
 _content_album_files = {}
 
 
+def telegram_choice_kb(prefix):
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="Да", callback_data=f"{prefix}:1"),
+        InlineKeyboardButton(text="Нет", callback_data=f"{prefix}:0"),
+    ]])
+
+
+async def _ask_track_telegram(message, state):
+    await state.set_state(AddClient.track_telegram)
+    await message.answer("Отслеживаем результаты в Telegram для этого клиента?",
+                         reply_markup=telegram_choice_kb("add_track_telegram"))
+
+
+@router.callback_query(AddClient.track_telegram, F.data.startswith("add_track_telegram:"))
+async def add_track_telegram(callback: CallbackQuery, state: FSMContext):
+    if not await is_admin(callback.from_user.id, router): return
+    value = callback.data.rsplit(":", 1)[1]
+    if value not in {"0", "1"}: return
+    await state.update_data(track_telegram=value == "1")
+    await state.set_state(AddClient.services)
+    await callback.message.answer("Какие услуги оказываем клиенту?\n\nНапишите свободным текстом, например: создание веток; аналитика")
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("telegram_settings:"))
+async def telegram_settings(callback: CallbackQuery):
+    if not await is_admin(callback.from_user.id, router): return
+    cid = int(callback.data.split(":")[1])
+    client = await DB.get_client(cid)
+    if not client:
+        await callback.answer("Клиент не найден", show_alert=True); return
+    current = "Да" if tracks_telegram(client) else "Нет"
+    await callback.message.answer(f"Отслеживаем результаты в Telegram? Сейчас: {current}.",
+                                 reply_markup=telegram_choice_kb(f"set_track_telegram:{cid}"))
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("set_track_telegram:"))
+async def set_track_telegram(callback: CallbackQuery):
+    if not await is_admin(callback.from_user.id, router): return
+    _, cid, value = callback.data.split(":")
+    if value not in {"0", "1"}: return
+    client = await DB.get_client(int(cid))
+    if not client:
+        await callback.answer("Клиент не найден", show_alert=True); return
+    await DB.set_track_telegram(int(cid), value == "1")
+    client = await DB.get_client(int(cid))
+    await callback.message.answer(card_text(client), reply_markup=client_card_kb(client["id"], client["topic_id"], SETTINGS.work_group_id))
+    await callback.answer("Настройка сохранена")
+
+
+async def _state_tracks_telegram(state):
+    data = await state.get_data()
+    return tracks_telegram(await DB.get_client(data["client_id"]))
+
+
+async def _telegram_screen_or_finish(message, state, baseline):
+    if not await _state_tracks_telegram(state):
+        await (_finish_baseline(message, state) if baseline else _finish_weekly(message, state))
+        return
+    await state.set_state(BaselineFlow.telegram_screen if baseline else WeeklyAnalyticsFlow.telegram_screen)
+    await message.answer("Пришлите скрин Telegram или нажмите «Пропустить»:",
+                         reply_markup=skip_photo_kb("baseline_skip_tg" if baseline else "weekly_skip_tg"))
+
+
 async def _finish_content_album(message: Message, state: FSMContext, task_key, callback_data: str):
     await asyncio.sleep(1.5)
 
@@ -70,18 +136,7 @@ async def _finish_content_album(message: Message, state: FSMContext, task_key, c
 
     await state.update_data(content_file_ids=existing, content_file_id=existing)
 
-    if callback_data == "baseline_content_done":
-        await state.set_state(BaselineFlow.telegram_screen)
-        skip_callback = "baseline_skip_tg"
-    else:
-        await state.set_state(WeeklyAnalyticsFlow.telegram_screen)
-        skip_callback = "weekly_skip_tg"
-
-    await message.answer(
-        f"✅ Альбом сохранён. Лучших постов: {len(existing)}.\n\n"
-        "Пришлите скрин Telegram или нажмите «Пропустить»:",
-        reply_markup=skip_photo_kb(skip_callback),
-    )
+    await _telegram_screen_or_finish(message, state, callback_data == "baseline_content_done")
 
 
 async def _store_content_photo(message: Message, state: FSMContext, callback_data: str):
@@ -112,17 +167,7 @@ async def _store_content_photo(message: Message, state: FSMContext, callback_dat
         return
 
     await state.update_data(content_file_ids=[fid], content_file_id=[fid])
-    if callback_data == "baseline_content_done":
-        await state.set_state(BaselineFlow.telegram_screen)
-        skip_callback = "baseline_skip_tg"
-    else:
-        await state.set_state(WeeklyAnalyticsFlow.telegram_screen)
-        skip_callback = "weekly_skip_tg"
-
-    await message.answer(
-        "✅ Фото сохранено.\n\nПришлите скрин Telegram или нажмите «Пропустить»:",
-        reply_markup=skip_photo_kb(skip_callback),
-    )
+    await _telegram_screen_or_finish(message, state, callback_data == "baseline_content_done")
 
 
 def content_screens_done_kb(callback_data: str, no_posts_callback: str):
@@ -157,17 +202,7 @@ async def _continue_without_best_posts(
     baseline: bool,
 ) -> None:
     await state.update_data(content_file_ids=[], content_file_id=[])
-    if baseline:
-        await state.set_state(BaselineFlow.telegram_screen)
-        skip_callback = "baseline_skip_tg"
-    else:
-        await state.set_state(WeeklyAnalyticsFlow.telegram_screen)
-        skip_callback = "weekly_skip_tg"
-    await message.answer(
-        "Отметила: постов за этот период не было ✅\n\n"
-        "Пришлите скрин Telegram или нажмите «Пропустить»: ",
-        reply_markup=skip_photo_kb(skip_callback),
-    )
+    await _telegram_screen_or_finish(message, state, baseline)
 
 
 def card_text(c):
@@ -182,6 +217,7 @@ def card_text(c):
         billing_text = "—"
     return (f"<b>{c['name']}</b>\n\nThreads: @{c['threads_username_normalized']}\nTelegram: @{c['telegram_username'] or '—'}\n"
             f"Публикация: {publish_label}\n"
+            f"Статистика Telegram: {'включена' if tracks_telegram(c) else 'выключена'}\n"
             f"Услуги: {c['services'] or '—'}\n"
             f"Стоимость: {price_text}\n"
             f"Расчётный период: {billing_text}\n"
@@ -347,13 +383,7 @@ async def add_publish_mode(callback: CallbackQuery, state: FSMContext):
     else:
         # Для проекта, который ведём мы, Telegram клиента не обязателен.
         await state.update_data(telegram="-")
-        await state.set_state(AddClient.services)
-        await callback.message.answer(
-            "👩‍💻 Проект ведём мы.\n\n"
-            "Какие услуги оказываем клиенту?\n\n"
-            "Напишите свободным текстом, например:\n"
-            "Создание 4 веток ежедневно, кроме субботы; аналитика"
-        )
+        await _ask_track_telegram(callback.message, state)
 
     await callback.answer()
 
@@ -362,12 +392,7 @@ async def add_publish_mode(callback: CallbackQuery, state: FSMContext):
 async def add_telegram(message: Message, state: FSMContext):
     telegram = (message.text or "").strip()
     await state.update_data(telegram=telegram)
-    await state.set_state(AddClient.services)
-    await message.answer(
-        "Какие услуги оказываем клиенту?\n\n"
-        "Напишите свободным текстом, например:\n"
-        "Создание 4 веток ежедневно, кроме субботы; аналитика"
-    )
+    await _ask_track_telegram(message, state)
 
 
 @router.message(AddClient.services)
@@ -417,6 +442,7 @@ async def add_billing_start(message: Message, state: FSMContext):
     await message.answer(
         f"Проверьте данные:\n\nИмя: {data['name']}\nThreads: @{DB.normalize_threads(data['threads'])}\n"
         f"Telegram: @{DB.normalize_telegram(data.get('telegram')) or '—'}\nПубликация: {label}\n"
+        f"Статистика Telegram: {'да' if data.get('track_telegram') else 'нет'}\n"
         f"Услуги: {data['services']}\nСтоимость: {price_text} ₽/мес.\n"
         f"Первый период: {fmt(ps)}–{fmt(pe)}\nОплата до: {fmt(due)}\n"
         f"Следующий период: {fmt(ns)}–{fmt(ne)}\nСледующая оплата до: {fmt(ndue)}",
@@ -431,7 +457,7 @@ async def add_confirm(callback: CallbackQuery, state: FSMContext, bot: Bot):
     try:
         c = await DB.create_client(
             data["name"], data["threads"], data.get("telegram"),
-            data.get("publish_mode", "client"), data.get("services"), data.get("service_price"), data.get("billing_start")
+            data.get("publish_mode", "client"), data.get("services"), data.get("service_price"), data.get("billing_start"), track_telegram=data.get("track_telegram", False)
         )
     except ValueError as exc:
         await callback.message.answer(str(exc), reply_markup=admin_menu()); await state.clear(); await callback.answer(); return
@@ -803,6 +829,7 @@ async def restore_client(callback: CallbackQuery):
 
 
 async def _client_analytics_text(client_id: int) -> str:
+    show_telegram = tracks_telegram(await DB.get_client(client_id))
     a = await DB.analytics(client_id)
     baseline = await DB.get_baseline(client_id)
     raw_history = await DB.get_weekly_history(client_id, limit=24)
@@ -810,7 +837,7 @@ async def _client_analytics_text(client_id: int) -> str:
     # Ignore legacy weekly rows where cumulative account statistics were never recorded.
     history = [
         row for row in raw_history
-        if any(int(row[k] or 0) > 0 for k in ("total_views", "threads_followers", "telegram_followers"))
+        if any(int(row[k] or 0) > 0 for k in (("total_views", "threads_followers", "telegram_followers") if show_telegram else ("total_views", "threads_followers")))
     ][:12]
     latest = history[0] if history else None
 
@@ -831,7 +858,7 @@ async def _client_analytics_text(client_id: int) -> str:
                 f"\n👥 Подписчиков Threads: <b>{threads:,}</b> "
                 f"(<b>{threads - previous['threads_followers']:+,}</b>)"
             )
-        if telegram > 0:
+        if show_telegram:
             text += (
                 f"\n📣 Подписчиков Telegram: <b>{telegram:,}</b> "
                 f"(<b>{telegram - previous['telegram_followers']:+,}</b>)"
@@ -841,7 +868,7 @@ async def _client_analytics_text(client_id: int) -> str:
             text += f"\n\n👀 Общие просмотры аккаунта: <b>{baseline['total_views']:,}</b>"
         if int(baseline["threads_followers"] or 0) > 0:
             text += f"\n👥 Подписчиков Threads: <b>{baseline['threads_followers']:,}</b>"
-        if int(baseline["telegram_followers"] or 0) > 0:
+        if show_telegram:
             text += f"\n📣 Подписчиков Telegram: <b>{baseline['telegram_followers']:,}</b>"
         text += "\n\nНедельная статистика ещё не внесена."
     else:
@@ -871,7 +898,7 @@ async def _client_analytics_text(client_id: int) -> str:
                 lines.append(f"Изменение просмотров: {views_change:+,}")
             if threads > 0:
                 lines.append(f"Threads: {threads:,} ({threads - prev['threads_followers']:+,})")
-            if telegram > 0:
+            if show_telegram:
                 lines.append(f"Telegram: {telegram:,} ({telegram - prev['telegram_followers']:+,})")
             text += "\n".join(lines)
 
@@ -1018,7 +1045,12 @@ async def baseline_total_views(message: Message, state: FSMContext):
     )
 
 @router.message(BaselineFlow.threads_followers)
-async def baseline_1(message: Message, state: FSMContext): await _analytics_num(message, state,"threads_followers",BaselineFlow.telegram_followers,"Количество подписчиков Telegram (если канала нет — 0):")
+async def baseline_1(message: Message, state: FSMContext):
+    if await _state_tracks_telegram(state):
+        await _analytics_num(message, state, "threads_followers", BaselineFlow.telegram_followers, "Количество подписчиков Telegram:")
+    else:
+        await state.update_data(telegram_followers=0)
+        await _analytics_num(message, state, "threads_followers", BaselineFlow.overview_screen, 'Пришлите скрин «Обзор» из статистики Threads:')
 @router.message(BaselineFlow.telegram_followers)
 async def baseline_2(message: Message, state: FSMContext): await _analytics_num(message, state,"telegram_followers",BaselineFlow.overview_screen,'Пришлите скрин «Обзор» из статистики Threads:')
 @router.message(BaselineFlow.overview_screen, F.photo)
@@ -1045,12 +1077,7 @@ async def baseline_content_done(callback: CallbackQuery, state: FSMContext):
         await callback.answer("Сначала загрузите хотя бы один скрин.", show_alert=True)
         return
     await state.update_data(content_file_id=files)
-    await state.set_state(BaselineFlow.telegram_screen)
-    await callback.message.answer(
-        f"Лучшие посты сохранены: {len(files)} ✅\n\n"
-        "Пришлите скрин Telegram или нажмите «Пропустить»:",
-        reply_markup=skip_photo_kb("baseline_skip_tg"),
-    )
+    await _telegram_screen_or_finish(callback.message, state, True)
     await callback.answer()
 
 
@@ -1187,6 +1214,11 @@ async def wa1(message: Message, state: FSMContext):
         threads_followers=current,
         threads_followers_growth=growth,
     )
+    if not await _state_tracks_telegram(state):
+        await state.update_data(telegram_followers=data.get("previous_telegram_followers", 0), telegram_followers_growth=0)
+        await state.set_state(WeeklyAnalyticsFlow.overview_screen)
+        await message.answer('Пришлите скрин «Обзор» из статистики Threads:')
+        return
     await state.set_state(WeeklyAnalyticsFlow.telegram_followers)
     await message.answer(
         f"Изменение подписчиков Threads: {growth:+,} ✅\n\n"
@@ -1241,12 +1273,7 @@ async def weekly_content_done(callback: CallbackQuery, state: FSMContext):
         await callback.answer("Сначала загрузите хотя бы один скрин.", show_alert=True)
         return
     await state.update_data(content_file_id=files)
-    await state.set_state(WeeklyAnalyticsFlow.telegram_screen)
-    await callback.message.answer(
-        f"Лучшие посты сохранены: {len(files)} ✅\n\n"
-        "Пришлите скрин Telegram или нажмите «Пропустить»:",
-        reply_markup=skip_photo_kb("weekly_skip_tg"),
-    )
+    await _telegram_screen_or_finish(callback.message, state, False)
     await callback.answer()
 
 
@@ -1291,13 +1318,14 @@ async def _finish_weekly(message:Message,state:FSMContext,telegram_file_id=None)
     total_views = int(d.get("total_views", 0))
     threads_growth = int(d.get("threads_followers_growth", 0))
     telegram_growth = int(d.get("telegram_followers_growth", 0))
+    show_telegram = await _state_tracks_telegram(state)
     await state.clear()
     await message.answer(
         f"Статистика сохранена ✅\n\n"
         f"👀 Общие просмотры: {total_views:,}\n"
         f"📈 Изменение просмотров за неделю: {views_growth:+,}\n"
         f"👥 Threads: {d['threads_followers']:,} ({threads_growth:+,})\n"
-        f"📣 Telegram: {d['telegram_followers']:,} ({telegram_growth:+,})",
+        + (f"📣 Telegram: {d['telegram_followers']:,} ({telegram_growth:+,})" if show_telegram else ""),
         reply_markup=admin_menu(),
     )
     if workflow_week_raw:
@@ -1380,7 +1408,12 @@ async def ws4(m: Message,s: FSMContext): await _num(m,s,"reposts",WeeklyStatsFlo
 @router.message(WeeklyStatsFlow.quotes)
 async def ws5(m: Message,s: FSMContext): await _num(m,s,"quotes",WeeklyStatsFlow.new_followers,"Новые подписчики:")
 @router.message(WeeklyStatsFlow.new_followers)
-async def ws6(m: Message,s: FSMContext): await _num(m,s,"new_followers",WeeklyStatsFlow.telegram_clicks,"Переходы в Telegram:")
+async def ws6(m: Message,s: FSMContext):
+    if await _state_tracks_telegram(s):
+        await _num(m,s,"new_followers",WeeklyStatsFlow.telegram_clicks,"Переходы в Telegram:")
+    else:
+        await s.update_data(telegram_clicks=0)
+        await _num(m,s,"new_followers",WeeklyStatsFlow.best_post,"Лучшая ветка или -:")
 @router.message(WeeklyStatsFlow.telegram_clicks)
 async def ws7(m: Message,s: FSMContext): await _num(m,s,"telegram_clicks",WeeklyStatsFlow.best_post,"Лучшая ветка или -:")
 @router.message(WeeklyStatsFlow.best_post)

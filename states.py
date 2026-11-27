@@ -2,7 +2,7 @@ from aiogram.fsm.state import State, StatesGroup
 
 
 class AddClient(StatesGroup):
-    name = State(); threads = State(); telegram = State(); publish_mode = State(); services = State(); service_price = State(); billing_start = State(); confirm = State()
+    track_telegram = State(); name = State(); threads = State(); telegram = State(); publish_mode = State(); services = State(); service_price = State(); billing_start = State(); confirm = State()
 
 class LinkSheet(StatesGroup):
     url = State()

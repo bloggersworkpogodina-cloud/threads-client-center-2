@@ -1,4 +1,5 @@
 from __future__ import annotations
+from analytics_options import tracks_telegram
 
 import hashlib
 import html
@@ -403,8 +404,8 @@ def generate_act_pdf(
             f"({results.get('views_growth', 0):+,})\n"
             f"Подписчики Threads: {results.get('threads_start', 0):,} → {results.get('threads_end', 0):,} "
             f"({results.get('threads_growth', 0):+,})\n"
-            f"Подписчики Telegram: {results.get('telegram_start', 0):,} → {results.get('telegram_end', 0):,} "
-            f"({results.get('telegram_growth', 0):+,})\n",
+            + (f"Подписчики Telegram: {results.get('telegram_start', 0):,} → {results.get('telegram_end', 0):,} "
+               f"({results.get('telegram_growth', 0):+,})\n" if tracks_telegram(client) else ""),
             body,
         ),
         _p("3. Стоимость услуг", h),

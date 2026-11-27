@@ -1,4 +1,5 @@
 from __future__ import annotations
+from analytics_options import tracks_telegram
 
 import json
 import secrets
@@ -223,6 +224,8 @@ class Database:
             client_columns = {row[1] for row in await (await conn.execute("PRAGMA table_info(clients)")).fetchall()}
             if "publish_mode" not in client_columns:
                 await conn.execute("ALTER TABLE clients ADD COLUMN publish_mode TEXT NOT NULL DEFAULT 'client'")
+            if "track_telegram" not in client_columns:
+                await conn.execute("ALTER TABLE clients ADD COLUMN track_telegram INTEGER NOT NULL DEFAULT 0")
 
             if "contract_file_id" not in client_columns:
                 await conn.execute("ALTER TABLE clients ADD COLUMN contract_file_id TEXT")
@@ -339,7 +342,7 @@ class Database:
         value = value.strip().lstrip("@").split("?")[0].strip("/")
         return value or None
 
-    async def create_client(self, name: str, threads_username: str, telegram_username: str | None, publish_mode: str = "client", services: str | None = None, service_price: int | None = None, billing_start: str | None = None) -> aiosqlite.Row:
+    async def create_client(self, name: str, threads_username: str, telegram_username: str | None, publish_mode: str = "client", services: str | None = None, service_price: int | None = None, billing_start: str | None = None, track_telegram: bool = False) -> aiosqlite.Row:
         threads = self.normalize_threads(threads_username)
         telegram = self.normalize_telegram(telegram_username)
         invite_code = secrets.token_urlsafe(10)
@@ -349,10 +352,10 @@ class Database:
             try:
                 cur = await conn.execute(
                     """
-                    INSERT INTO clients(name, threads_username_normalized, telegram_username, invite_code, publish_mode, services, service_price, billing_start, is_active, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                    INSERT INTO clients(name, threads_username_normalized, telegram_username, invite_code, publish_mode, services, service_price, billing_start, track_telegram, is_active, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
                     """,
-                    (name.strip(), threads, telegram, invite_code, publish_mode, (services or "").strip() or None, service_price, billing_start, now, now),
+                    (name.strip(), threads, telegram, invite_code, publish_mode, (services or "").strip() or None, service_price, billing_start, int(track_telegram), now, now),
                 )
                 await conn.commit()
             except aiosqlite.IntegrityError as exc:
@@ -388,6 +391,11 @@ class Database:
     async def get_client(self, client_id: int):
         async with self.connect() as conn:
             return await (await conn.execute("SELECT * FROM clients WHERE id = ?", (client_id,))).fetchone()
+
+    async def set_track_telegram(self, client_id: int, enabled: bool):
+        async with self.connect() as conn:
+            await conn.execute("UPDATE clients SET track_telegram=? WHERE id=?", (int(enabled), client_id))
+            await conn.commit()
 
     async def get_client_by_tg(self, telegram_id: int):
         async with self.connect() as conn:
@@ -696,6 +704,7 @@ class Database:
 
 
     async def get_client_screenshots(self, client_id: int) -> list[dict[str, str]]:
+        show_telegram = tracks_telegram(await self.get_client(client_id))
         screenshots: list[dict[str, str]] = []
         seen: set[str] = set()
 
@@ -716,7 +725,8 @@ class Database:
             if baseline:
                 add(baseline["overview_file_id"], "🚀 Старт проекта — Обзор")
                 add(baseline["content_file_id"], "🚀 Старт проекта — Контент")
-                add(baseline["telegram_file_id"], "🚀 Старт проекта — Telegram")
+                if show_telegram:
+                    add(baseline["telegram_file_id"], "🚀 Старт проекта — Telegram")
 
             rows = await (await conn.execute(
                 """SELECT week_start, week_end, overview_file_id, content_file_id, telegram_file_id
@@ -735,7 +745,8 @@ class Database:
                 period = f"{row['week_start']}–{row['week_end']}"
                 add(row["overview_file_id"], f"📊 {period} — Обзор")
                 add(row["content_file_id"], f"📊 {period} — Контент")
-                add(row["telegram_file_id"], f"📊 {period} — Telegram")
+                if show_telegram:
+                    add(row["telegram_file_id"], f"📊 {period} — Telegram")
 
         return screenshots
 
