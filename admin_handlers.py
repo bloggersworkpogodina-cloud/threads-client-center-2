@@ -9,7 +9,7 @@ from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, InputMediaPhoto
 
-from states import AddClient, LinkPlan, LinkSheet, WeeklyStatsFlow, BaselineFlow, WeeklyAnalyticsFlow, ClientDocsFlow, ClientTermsFlow, ActFlow, BroadcastFlow
+from states import AddClient, LinkPlan, LinkSheet, WeeklyStatsFlow, BaselineFlow, WeeklyAnalyticsFlow, ClientDocsFlow, ClientTermsFlow, ActFlow, BroadcastFlow, StatsWeekCorrection
 from keyboards import admin_menu, client_card_kb, confirm_client_kb, skip_photo_kb
 from topics import ensure_topic, topic_log
 from documents import generate_contract_pdf, generate_act_pdf, temp_pdf, content_service_text
@@ -1125,14 +1125,33 @@ async def _begin_weekly_analytics(
     state: FSMContext,
     cid: int,
     workflow_week_start: date | None = None,
+    report_week_start: date | None = None,
 ) -> None:
     if not await DB.get_client(cid):
         await callback.answer("Клиент не найден", show_alert=True)
         return
-    previous = await DB.previous_account_totals(cid)
+    if workflow_week_start is None and report_week_start is None:
+        today = datetime.now(SETTINGS.tz).date()
+        current = today - timedelta(days=today.weekday())
+        previous_week = current - timedelta(days=7)
+        await state.clear()
+        await callback.message.answer("За какую неделю вносим статистику?", reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text=f"Прошлая: {fmt(previous_week)}–{fmt(previous_week+timedelta(days=6))}", callback_data=f"stats_week:{cid}:{previous_week.isoformat()}")],
+            [InlineKeyboardButton(text=f"Текущая: {fmt(current)}–{fmt(current+timedelta(days=6))}", callback_data=f"stats_week:{cid}:{current.isoformat()}")],
+        ]))
+        await callback.answer()
+        return
+    if workflow_week_start:
+        analytics_start, analytics_end = analytics_week_for(workflow_week_start)
+    else:
+        analytics_start = report_week_start
+        analytics_end = analytics_start + timedelta(days=6)
+    previous = await DB.previous_account_totals_before(cid, analytics_start.isoformat())
     await state.clear()
     state_data = dict(
         client_id=cid,
+        analytics_week_start=analytics_start.isoformat(),
+        analytics_week_end=analytics_end.isoformat(),
         previous_total_views=previous["total_views"],
         previous_threads_followers=previous["threads_followers"],
         previous_telegram_followers=previous["telegram_followers"],
@@ -1147,11 +1166,92 @@ async def _begin_weekly_analytics(
     await state.update_data(**state_data)
     await state.set_state(WeeklyAnalyticsFlow.total_views)
     await callback.message.answer(
+        f"Статистика за {fmt(analytics_start)}–{fmt(analytics_end)}\n\n"
         "👀 Текущие общие просмотры аккаунта:\n\n"
         f"Предыдущее значение: {previous['total_views']:,}\n"
         "Введите новое число с верхней панели статистики Threads."
     )
     await callback.answer()
+
+
+@router.callback_query(F.data.startswith("stats_week:"))
+async def stats_week_selected(callback: CallbackQuery, state: FSMContext):
+    if not await is_admin(callback.from_user.id, router): return
+    _, cid, raw = callback.data.split(":")
+    try:
+        week = parse_week_start(raw)
+    except ValueError:
+        await callback.answer("Неверная неделя", show_alert=True); return
+    await _begin_weekly_analytics(callback, state, int(cid), report_week_start=week)
+
+
+@router.callback_query(F.data.startswith("stats_dates:"))
+async def stats_dates(callback: CallbackQuery, state: FSMContext):
+    if not await is_admin(callback.from_user.id, router): return
+    cid = int(callback.data.split(":")[1])
+    rows = await DB.get_weekly_history(cid, limit=24)
+    await state.clear()
+    if not rows:
+        await callback.message.answer("У этого клиента нет сохранённой недельной статистики.")
+    else:
+        await callback.message.answer("Выберите запись, у которой неверно указана неделя:", reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text=f"{row['week_start']}–{row['week_end']} · просмотры {row['total_views']:,}", callback_data=f"stats_date_edit:{cid}:{row['week_start']}")] for row in rows
+        ]))
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("stats_date_edit:"))
+async def stats_date_edit(callback: CallbackQuery, state: FSMContext):
+    if not await is_admin(callback.from_user.id, router): return
+    _, cid, source = callback.data.split(":")
+    rows = await DB.get_weekly_history(int(cid), limit=10000)
+    row = next((row for row in rows if row["week_start"] == source), None)
+    if row is None:
+        await callback.answer("Запись не найдена", show_alert=True); return
+    await state.clear()
+    await state.update_data(client_id=int(cid),source_week=source,source_updated_at=row['updated_at'])
+    await state.set_state(StatsWeekCorrection.target_date)
+    await callback.message.answer(f"Запись за {row['week_start']}–{row['week_end']}:\nПросмотры: {row['total_views']:,}\nПодписчики Threads: {row['threads_followers']:,}\n\nВведите дату понедельника правильной недели: ДД.ММ.ГГГГ. Цифры и скриншоты будут сохранены.")
+    await callback.answer()
+
+
+@router.message(StatsWeekCorrection.target_date)
+async def stats_date_input(message: Message, state: FSMContext):
+    if not await is_admin(message.from_user.id, router): return
+    try:
+        target = datetime.strptime((message.text or "").strip(), "%d.%m.%Y").date()
+        if target.weekday() != 0: raise ValueError()
+    except ValueError:
+        await message.answer("Введите дату понедельника в формате ДД.ММ.ГГГГ."); return
+    data = await state.get_data()
+    if await DB.has_weekly_stats(data['client_id'], target.isoformat()):
+        await message.answer("На эту неделю уже есть запись. Обе записи сохранены, перезаписи не будет."); return
+    await state.update_data(target_week=target.isoformat())
+    await state.set_state(StatsWeekCorrection.confirm)
+    await message.answer(f"Перенести статистику с недели {data['source_week']} на {fmt(target)}–{fmt(target+timedelta(days=6))}?",reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ Перенести",callback_data="stats_date_confirm"),InlineKeyboardButton(text="Отмена",callback_data="stats_date_cancel")]
+    ]))
+
+
+@router.callback_query(StatsWeekCorrection.confirm, F.data == "stats_date_confirm")
+async def stats_date_confirm(callback: CallbackQuery, state: FSMContext):
+    if not await is_admin(callback.from_user.id, router): return
+    data = await state.get_data()
+    try:
+        await DB.move_statistics_week(data['client_id'], data['source_week'], data['target_week'], data['source_updated_at'])
+    except ValueError as exc:
+        await callback.message.answer(str(exc))
+    else:
+        await callback.message.answer("Неделя исправлена. Цифры и скриншоты сохранены. Сформируйте неподписанный акт заново, чтобы он подтянул статистику.")
+    await state.clear()
+    await callback.answer()
+
+
+@router.callback_query(StatsWeekCorrection.confirm, F.data == "stats_date_cancel")
+async def stats_date_cancel(callback: CallbackQuery, state: FSMContext):
+    if not await is_admin(callback.from_user.id, router): return
+    await state.clear()
+    await callback.answer("Перенос отменён")
 
 
 @router.callback_query(F.data.startswith("weekly_analytics:"))
@@ -1321,7 +1421,7 @@ async def _finish_weekly(message:Message,state:FSMContext,telegram_file_id=None)
     show_telegram = await _state_tracks_telegram(state)
     await state.clear()
     await message.answer(
-        f"Статистика сохранена ✅\n\n"
+        f"Статистика сохранена за {fmt(start)}–{fmt(end)} ✅\n\n"
         f"👀 Общие просмотры: {total_views:,}\n"
         f"📈 Изменение просмотров за неделю: {views_growth:+,}\n"
         f"👥 Threads: {d['threads_followers']:,} ({threads_growth:+,})\n"

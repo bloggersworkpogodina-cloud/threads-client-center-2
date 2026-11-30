@@ -607,6 +607,36 @@ class Database:
                 (client_id, limit),
             )).fetchall()
 
+    async def move_statistics_week(self, client_id, source, target, expected_updated_at):
+        from datetime import date, timedelta
+        start = date.fromisoformat(target)
+        if start.weekday() != 0:
+            raise ValueError("Укажите понедельник нужной недели.")
+        if source == target:
+            raise ValueError("Эта статистика уже относится к выбранной неделе.")
+        async with self.connect() as conn:
+            await conn.execute("BEGIN IMMEDIATE")
+            row = await (await conn.execute("SELECT * FROM weekly_stats WHERE client_id=? AND week_start=?", (client_id, source))).fetchone()
+            if not row or row["updated_at"] != expected_updated_at:
+                raise ValueError("Запись изменилась. Откройте выбор недели заново.")
+            exists = await (await conn.execute("SELECT 1 FROM weekly_stats WHERE client_id=? AND week_start=?", (client_id, target))).fetchone()
+            if exists:
+                raise ValueError("На выбранную неделю уже есть статистика. Перенос отменён, обе записи сохранены.")
+            await conn.execute("UPDATE weekly_stats SET week_start=?,week_end=?,updated_at=? WHERE client_id=? AND week_start=?", (target,(start+timedelta(days=6)).isoformat(),datetime.utcnow().isoformat(),client_id,source))
+            # Recompute changes from cumulative snapshots; leave legacy rows intact.
+            baseline = await (await conn.execute("SELECT total_views FROM client_baseline WHERE client_id=?",(client_id,))).fetchone()
+            previous = int(baseline["total_views"] or 0) if baseline else 0
+            history = await (await conn.execute("SELECT week_start,total_views,overview_file_id FROM weekly_stats WHERE client_id=? ORDER BY week_start",(client_id,))).fetchall()
+            for item in history:
+                if item["overview_file_id"] is None and not item["total_views"]:
+                    continue
+                current = int(item["total_views"] or 0)
+                if item["week_start"] >= min(source, target):
+                    await conn.execute("UPDATE weekly_stats SET views=? WHERE client_id=? AND week_start=?",(current-previous,client_id,item["week_start"]))
+                previous = current
+            await conn.commit()
+        await self.log_event(client_id,"statistics_week_corrected",{"from":source,"to":target,"previous_record":dict(row)})
+
     async def has_weekly_stats(self, client_id: int, week_start: str) -> bool:
         async with self.connect() as conn:
             row = await (await conn.execute(
@@ -836,6 +866,7 @@ class Database:
             return {
                 # Prepared content is confirmed separately; never infer from deliveries.
                 "analytics_count": int(analytics_row["cnt"] or 0),
+                "has_period_statistics": bool(rows),
                 "views_start": first_views,
                 "views_end": end_views,
                 "views_growth": end_views - first_views,

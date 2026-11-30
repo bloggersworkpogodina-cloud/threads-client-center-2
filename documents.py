@@ -362,6 +362,19 @@ def temp_pdf(prefix: str) -> str:
     return path
 
 
+def act_statistics_text(results, client):
+    if results.get("has_period_statistics") is False:
+        return "Статистика за выбранный период не найдена. Проверьте недели в истории статистики."
+    text = (f"Общие просмотры аккаунта: {results.get('views_start', 0):,} → {results.get('views_end', 0):,} "
+            f"({results.get('views_growth', 0):+,})\n"
+            f"Подписчики Threads: {results.get('threads_start', 0):,} → {results.get('threads_end', 0):,} "
+            f"({results.get('threads_growth', 0):+,})\n")
+    if tracks_telegram(client):
+        text += (f"Подписчики Telegram: {results.get('telegram_start', 0):,} → {results.get('telegram_end', 0):,} "
+                 f"({results.get('telegram_growth', 0):+,})\n")
+    return text
+
+
 def generate_act_pdf(
     client,
     act,
@@ -406,12 +419,7 @@ def generate_act_pdf(
         _p(
             f"Создано веток (постов): {results.get('prepared_posts', 'не подтверждено')}\n"
             f"Подготовлено и предоставлено аналитических отчётов: {results.get('analytics_count', 1)}\n\n"
-            f"Общие просмотры аккаунта: {results.get('views_start', 0):,} → {results.get('views_end', 0):,} "
-            f"({results.get('views_growth', 0):+,})\n"
-            f"Подписчики Threads: {results.get('threads_start', 0):,} → {results.get('threads_end', 0):,} "
-            f"({results.get('threads_growth', 0):+,})\n"
-            + (f"Подписчики Telegram: {results.get('telegram_start', 0):,} → {results.get('telegram_end', 0):,} "
-               f"({results.get('telegram_growth', 0):+,})\n" if tracks_telegram(client) else ""),
+            + act_statistics_text(results, client),
             body,
         ),
         _p("3. Стоимость услуг", h),

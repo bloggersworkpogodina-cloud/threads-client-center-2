@@ -78,3 +78,8 @@ class ActRemarkFlow(StatesGroup):
 
 class BroadcastFlow(StatesGroup):
     text = State()
+
+
+class StatsWeekCorrection(StatesGroup):
+    target_date = State()
+    confirm = State()
