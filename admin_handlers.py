@@ -12,7 +12,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 from states import AddClient, LinkPlan, LinkSheet, WeeklyStatsFlow, BaselineFlow, WeeklyAnalyticsFlow, ClientDocsFlow, ClientTermsFlow, ActFlow, BroadcastFlow
 from keyboards import admin_menu, client_card_kb, confirm_client_kb, skip_photo_kb
 from topics import ensure_topic, topic_log
-from documents import generate_contract_pdf, generate_act_pdf, temp_pdf
+from documents import generate_contract_pdf, generate_act_pdf, temp_pdf, content_service_text
 from billing import period, fmt, latest_completed_period
 from posts import POSTS_ALREADY_SENT, send_today_posts
 from weekly_workflow import (
@@ -1582,7 +1582,7 @@ async def client_act_start(callback: CallbackQuery, state: FSMContext):
         f"<b>Акт за период {fmt(start_date)}–{fmt(end_date)}</b>\n\n"
         "Напишите, какие услуги фактически указываем в акте.\n\n"
         "Например:\n"
-        "1. Подготовка и публикация веток (постов) в Threads.\n"
+        "1. Создание и передача веток (постов) для Threads.\n"
         "2. Подготовка и предоставление еженедельной аналитики."
     )
     await callback.answer()
@@ -1603,7 +1603,63 @@ async def client_act_content(message: Message, state: FSMContext):
         await message.answer("Клиент не найден.")
         return
 
+    await state.update_data(services_text=content_service_text(services_text))
+    await _ask_act_count(message, state, c)
+
+
+async def _ask_act_count(message, state, client):
+    data = await state.get_data()
+    await state.update_data(suggested_count=None)
+    await state.set_state(ActFlow.prepared_count)
+    text = "Сколько веток создано за период " + data["period_start"] + " — " + data["period_end"] + "?\n\n"
+    keyboard = None
+    if client["sheet_url"]:
+        try:
+            info = await SHEETS.count_content(client["sheet_url"], date.fromisoformat(data["period_start"]), date.fromisoformat(data["period_end"]))
+            count = info["count"]
+            await state.update_data(suggested_count=count)
+            text += f"В контент-плане найдено строк с текстом за этот период: {count}.\n"
+            text += "Проверьте, что это завершённые ветки, а не черновики. Подтвердите число или введите правильное."
+            if info["invalid_dates"]:
+                text += f"\nСтрок с текстом и нераспознанной датой: {info['invalid_dates']} — они не включены в подсчёт."
+            keyboard = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=f"✅ Подтвердить: {count}",callback_data="act_count_confirm")]])
+        except Exception:
+            text += "Контент-план сейчас прочитать не удалось. Введите фактическое количество созданных веток числом."
+    else:
+        text += "Контент-план не подключён. Введите фактическое количество созданных веток числом."
+    await message.answer(text, reply_markup=keyboard, parse_mode=None)
+
+
+@router.callback_query(ActFlow.prepared_count, F.data == "act_count_confirm")
+async def act_count_confirm(callback: CallbackQuery, state: FSMContext):
+    if not await is_admin(callback.from_user.id, router): return
+    data = await state.get_data()
+    count = data.get("suggested_count")
+    if count is None:
+        await callback.answer("Введите количество числом", show_alert=True); return
+    await callback.answer()
+    await _finish_act_with_count(callback.message, state, count)
+
+
+@router.message(ActFlow.prepared_count)
+async def act_count_input(message: Message, state: FSMContext):
+    if not await is_admin(message.from_user.id, router): return
+    raw = (message.text or "").strip().replace(" ", "")
+    if not raw.isascii() or not raw.isdigit() or len(raw) > 7:
+        await message.answer("Введите целое неотрицательное число созданных веток."); return
+    await _finish_act_with_count(message, state, int(raw))
+
+
+async def _finish_act_with_count(message, state, count):
+    data = await state.get_data()
+    cid = int(data["client_id"])
+    c = await DB.get_client(cid)
+    if not c:
+        await state.clear(); await message.answer("Клиент не найден"); return
+    services_text = data["services_text"]
     results = await DB.act_results(cid, data["period_start"], data["period_end"])
+    results["prepared_posts"] = count
+    results["prepared_posts_source"] = "admin_confirmed"
     act = await DB.save_service_act(
         cid,
         data["period_start"],
@@ -1628,6 +1684,7 @@ async def client_act_content(message: Message, state: FSMContext):
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                 [InlineKeyboardButton(text="📨 Отправить клиенту", callback_data=f"act_send:{act['id']}")],
                 [InlineKeyboardButton(text="✏️ Изменить содержание", callback_data=f"act_edit:{act['id']}")],
+                [InlineKeyboardButton(text="🔢 Изменить количество веток", callback_data=f"act_count_edit:{act['id']}")],
             ]),
         )
     finally:
@@ -1635,6 +1692,21 @@ async def client_act_content(message: Message, state: FSMContext):
             __import__("os").remove(path)
         except OSError:
             pass
+
+
+@router.callback_query(F.data.startswith("act_count_edit:"))
+async def act_count_edit(callback: CallbackQuery, state: FSMContext):
+    if not await is_admin(callback.from_user.id, router): return
+    act = await DB.get_service_act(int(callback.data.split(":")[1]))
+    if not act or act["status"] == "signed":
+        await callback.answer("Акт не найден или уже подписан", show_alert=True); return
+    client = await DB.get_client(act["client_id"])
+    if not client:
+        await callback.answer("Клиент не найден", show_alert=True); return
+    await state.clear()
+    await state.update_data(client_id=act["client_id"], period_start=act["period_start"], period_end=act["period_end"], services_text=content_service_text(act["services_text"]))
+    await callback.answer()
+    await _ask_act_count(callback.message, state, client)
 
 
 @router.callback_query(F.data.startswith("act_edit:"))

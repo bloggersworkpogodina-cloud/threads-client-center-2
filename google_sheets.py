@@ -237,6 +237,33 @@ class GoogleSheetsService:
     async def read_posts_with_diagnostics(self, sheet_url: str, target_date: date) -> SheetReadResult:
         return await asyncio.to_thread(self._read_posts_with_diagnostics_sync, sheet_url, target_date)
 
+    def _count_content_sync(self, sheet_url: str, start: date, end: date) -> dict:
+        if start > end:
+            raise ValueError("Начало периода позже окончания")
+        book, sheet = self._open_sheet(sheet_url)
+        values = sheet.get_all_values()
+        indices = self._column_indices(values)
+        count = 0
+        invalid_dates = 0
+        for row in values[1:]:
+            def cell(key):
+                index = indices[key]
+                return row[index] if index < len(row) else ""
+            if not _clean_cell(cell("text")):
+                continue
+            day = _norm_date(cell("date"))
+            if day is None:
+                invalid_dates += 1
+            elif start.isoformat() <= day <= end.isoformat():
+                count += 1
+        # This is a proposal: a filled row can still be a draft. Admin confirms
+        # completed work, independent of delivery and publication status.
+        return {"count": count, "invalid_dates": invalid_dates,
+                "sheet_title": str(sheet.title), "table_title": str(book.title)}
+
+    async def count_content(self, sheet_url: str, start: date, end: date) -> dict:
+        return await asyncio.to_thread(self._count_content_sync, sheet_url, start, end)
+
     async def validate(self, sheet_url: str) -> dict[str, str | int | None]:
         def read():
             _, worksheet = self._open_sheet(sheet_url)

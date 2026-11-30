@@ -784,16 +784,6 @@ class Database:
 
     async def act_results(self, client_id: int, period_start: str, period_end: str) -> dict[str, int]:
         async with self.connect() as conn:
-            # Count only the content rows that belong to THIS billing period.
-            # daily_posts contains one row per prepared/sent post and therefore
-            # cannot inflate because of cumulative publication confirmations.
-            posts_row = await (await conn.execute(
-                """SELECT COUNT(*) AS cnt
-                   FROM daily_posts
-                   WHERE client_id=? AND post_date BETWEEN ? AND ?""",
-                (client_id, period_start, period_end),
-            )).fetchone()
-
             # One weekly_stats row = one weekly analytics report.
             analytics_row = await (await conn.execute(
                 """SELECT COUNT(*) AS cnt
@@ -844,7 +834,7 @@ class Database:
                 end_telegram = first_telegram
 
             return {
-                "published_posts": int(posts_row["cnt"] or 0),
+                # Prepared content is confirmed separately; never infer from deliveries.
                 "analytics_count": int(analytics_row["cnt"] or 0),
                 "views_start": first_views,
                 "views_end": end_views,

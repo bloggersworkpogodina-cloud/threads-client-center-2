@@ -69,6 +69,7 @@ class ClientTermsFlow(StatesGroup):
 
 class ActFlow(StatesGroup):
     content = State()
+    prepared_count = State()
 
 
 class ActRemarkFlow(StatesGroup):

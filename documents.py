@@ -20,7 +20,7 @@ from reportlab.platypus import Paragraph, SimpleDocTemplate, Table, TableStyle
 from billing import period, fmt
 
 
-TEMPLATE_VERSION = "2026-10-02-v4"
+TEMPLATE_VERSION = "2026-11-30-content-v5"
 POLICY_VERSION = "2026-07-28-v1"
 
 
@@ -96,6 +96,11 @@ def _p(text: str, style) -> Paragraph:
     return Paragraph(html.escape(text).replace("\n", "<br/>"), style)
 
 
+def content_service_text(text: str) -> str:
+    # Correct the old built-in service phrase in newly generated documents.
+    return re.sub(r"(?i)подготовка и публикация", "Создание и передача", text or "")
+
+
 def _clean_platform_words(text: str) -> str:
     text = re.sub(r"(?i)\bthreads\b", "цифрового контента", text or "")
     text = re.sub(r"(?i)\bmeta\b", "", text)
@@ -123,7 +128,7 @@ def generate_contract_pdf(client, signer_name: str, settings, output_path: str, 
 
     ps, pe, first_due = period(client["billing_start"], 0)
     contract_no = f"УСЛ-{client['id']}-{ps.strftime('%Y%m%d')}"
-    services = _clean_platform_words(client["services"] or "Создание, подготовка и аналитика цифрового контента")
+    services = _clean_platform_words(content_service_text(client["services"] or "Создание, подготовка и аналитика цифрового контента"))
     customer_status = _customer_status_label(client["customer_type"])
 
     if client["customer_type"] == "company":
@@ -179,6 +184,7 @@ def generate_contract_pdf(client, signer_name: str, settings, output_path: str, 
             "3.4. Непредоставление Заказчиком необходимых сведений является основанием для переноса сроков на период задержки и не считается нарушением обязательств Исполнителя.",
             "3.5. Стоимость расчётного периода не уменьшается, когда невозможность выполнения отдельных работ вызвана действиями или бездействием Заказчика.",
             "3.6. Исполнитель вправе использовать программное обеспечение, сервисы автоматизации и технологии искусственного интеллекта.",
+            "3.7. Исполнитель создаёт и передаёт Заказчику контент. Публикация подготовленного контента в социальных сетях не входит в обязательства Исполнителя. Объём созданного контента учитывается независимо от его публикации Заказчиком.",
         ]),
         ("4. ПРАВА И ОБЯЗАННОСТИ СТОРОН", [
             "4.1. Исполнитель обязуется оказывать услуги добросовестно, соблюдать согласованный перечень услуг, уведомлять о препятствующих обстоятельствах и обеспечивать конфиденциальность полученной информации.",
@@ -395,10 +401,10 @@ def generate_act_pdf(
             body,
         ),
         _p("1. Оказанные услуги", h),
-        _p(act["services_text"], body),
+        _p(content_service_text(act["services_text"]), body),
         _p("2. Результаты за расчётный период", h),
         _p(
-            f"Подготовлено и опубликовано/передано публикаций: {results.get('published_posts', 0)}\n"
+            f"Создано веток (постов): {results.get('prepared_posts', 'не подтверждено')}\n"
             f"Подготовлено и предоставлено аналитических отчётов: {results.get('analytics_count', 1)}\n\n"
             f"Общие просмотры аккаунта: {results.get('views_start', 0):,} → {results.get('views_end', 0):,} "
             f"({results.get('views_growth', 0):+,})\n"
